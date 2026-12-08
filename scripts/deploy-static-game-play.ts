@@ -296,7 +296,7 @@ async function fetchOrCacheBundleZip(
       }
     }
   }
-  // A 274-bundle run should not abort on one stalled CDN response; integrity is still checked below.
+  // A full-catalog run should not abort on one stalled CDN response; integrity is still checked below.
   let archive: Buffer | undefined;
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3 && !archive; attempt += 1) {
@@ -428,7 +428,7 @@ export async function deployStaticGamePlay(options: DeployStaticGamePlayOptions)
 
     const rawIndex = fileMap.get('index.html');
     assert(rawIndex, `Template ${item.id} is missing index.html`);
-    const prepared = prepareStaticPlayHtml(rawIndex);
+    const prepared = prepareStaticPlayHtml(rawIndex, item.id);
     fileMap.set('index.html', prepared.html);
 
     const audit = auditStaticGameFiles(item.id, fileMap, { checkCover: true, requireViewport: true });
