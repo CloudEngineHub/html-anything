@@ -15,6 +15,8 @@ import {
 import {
   HOST_CAPABILITIES,
   HOST_CONTRACT_VERSION,
+  hostErr,
+  hostOk,
   type DesktopPreferenceDescriptor,
   type DesktopPreferenceKey,
   type DesktopPreferencesSnapshot,
@@ -22,6 +24,7 @@ import {
   type HostPlatform,
   type HostReleaseChannel,
   type HostRuntimeInfo,
+  type HostInvokeResult,
 } from '../../shared/desktop-contract.ts';
 import type {
   DesktopChromeInsets,
@@ -36,14 +39,16 @@ import {
 import { SignedConfigManager } from '../../packages/signed-config/index.ts';
 import {
   DesktopAuthHandoffManager,
+  createOdLoginStartGate,
   parseStudioAuthNavigationUrl,
   probeDesktopHandoffSupport,
   sanitizeAuthReturnPath,
+  shouldRetainOdDocumentAfterLogin,
   verifyElectronSessionDelivered,
 } from './auth-handoff.ts';
 import { createElectronSafeSecretStore } from './safe-secret-store.ts';
 import { createDesktopSentryReporter, resolveDesktopSentryDsn } from './sentry.ts';
-import { classifyLoadFailure, createIncidentId, probeConnectivity } from './startup-health.ts';
+import { classifyLoadFailure, createIncidentId, createStudioLoadGeneration, isRetainedDocumentLoadAbort, probeConnectivity } from './startup-health.ts';
 import { createSessionTracker, hasCrashDumpSince } from './session-health.ts';
 import { DesktopTelemetryCollector } from './telemetry.ts';
 import {
@@ -59,6 +64,7 @@ import {
 import { createDesktopDiagnosticZip, DesktopLogger } from './logger.ts';
 import { buildDesktopDockMenuTemplate, buildDesktopMenuTemplate } from './menu.ts';
 import { attachNativeContextMenu } from './context-menu.ts';
+import { runGuardedWindowTransition } from './native-unload.ts';
 import {
   buildDesktopChromeCss,
   buildMainWindowOptions,
@@ -78,6 +84,7 @@ import {
   attachWindowNavigationPolicies,
   isAllowedExternalUrl,
   resolveDefaultFallbackAuthOrigins,
+  restrictOdShellWindowPolicy,
   type PolicyWebContentsLike,
   type WindowPolicyConfig,
 } from './window-policy.ts';
@@ -94,6 +101,7 @@ import {
   isEnvironmentSwitcherEnabled,
   parseExtraAllowedEnvDomains,
   resolveEnvironmentSessionPartition,
+  resolveOdShellPrototypeUrl,
   validateTestEnvironmentUrl,
   type TestEnvironmentValidationOptions,
 } from './env-switcher.ts';
@@ -303,10 +311,21 @@ const envStore = envSwitcherEnabled
       envValidationOptions,
     )
   : null;
-let cliStudioUrlOverride: string | undefined = extractStudioUrlFromArgv(
-  process.argv,
-  envValidationOptions,
-);
+const odShellPrototypeUrl = resolveOdShellPrototypeUrl(process.argv, {
+  ...envValidationOptions,
+  isPackaged: app.isPackaged,
+});
+let cliStudioUrlOverride: string | undefined =
+  odShellPrototypeUrl ?? extractStudioUrlFromArgv(process.argv, envValidationOptions);
+
+function isOdShellPrototypeActive(): boolean {
+  return odShellPrototypeUrl !== undefined && cliStudioUrlOverride === odShellPrototypeUrl;
+}
+
+/** The platform document and its products share one trusted top-level origin. */
+function resolveAdditionalStudioOrigins(): readonly string[] | undefined {
+  return isOdShellPrototypeActive() ? [] : signedConfig.getActiveConfig().allowedOrigins;
+}
 
 function resolveBaseDefaultStudioUrl(): string {
   const envOverride = !app.isPackaged ? process.env.MOTION_DESKTOP_STUDIO_URL?.trim() : undefined;
@@ -348,6 +367,7 @@ function resolveStudioOrigin(): string {
 
 function resolveExplicitTestStudioOrigin(): string | undefined {
   if (!envSwitcherEnabled) return undefined;
+  if (isOdShellPrototypeActive()) return odShellPrototypeUrl;
   const activeUrl = resolveStudioUrl();
   const checked = validateTestEnvironmentUrl(activeUrl, envValidationOptions);
   if (!checked.ok) return undefined;
@@ -359,15 +379,20 @@ function resolveExplicitTestStudioOrigin(): string | undefined {
 }
 
 function resolveCurrentEnvironmentDescription() {
-  return describeDesktopEnvironment(resolveStudioUrl(), {
+  const description = describeDesktopEnvironment(resolveStudioUrl(), {
     channel: releaseChannel,
     defaultUrl: resolveBaseDefaultStudioUrl(),
   });
+  return isOdShellPrototypeActive() ? { ...description, isCustomOverride: true } : description;
 }
 
 function resolveCurrentSessionPartition(): string | undefined {
   if (!envSwitcherEnabled) return undefined;
-  return resolveEnvironmentSessionPartition(resolveStudioUrl(), resolveBaseDefaultStudioUrl());
+  return resolveEnvironmentSessionPartition(
+    resolveStudioUrl(),
+    resolveBaseDefaultStudioUrl(),
+    isOdShellPrototypeActive() ? 'od-shell' : 'studio',
+  );
 }
 
 const linuxCustomTitleBar = process.env.MOTION_LINUX_NATIVE_FRAME !== '1';
@@ -415,6 +440,8 @@ const MAX_PENDING_MENU_ACTIONS = 32;
 let signedConfigRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let windowStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let startupLoadWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let rearmStartupLoadWatchdog: (() => void) | null = null;
+const studioLoadGeneration = createStudioLoadGeneration();
 let unresponsiveTimer: ReturnType<typeof setTimeout> | null = null;
 let unresponsiveDialogOpen = false;
 let lastNormalWindowBounds: { x: number; y: number; width: number; height: number } | null = null;
@@ -463,6 +490,8 @@ function syncUpdaterPolicyFromSignedConfig(options?: { triggerCheckIfMandatory?:
 syncUpdaterPolicyFromSignedConfig();
 
 let pendingLoginReturnPath: string | undefined;
+let pendingLoginAttempt = 0;
+const odLoginStart = createOdLoginStartGate<Record<string, unknown>>();
 const handoffSupportCache = new Map<string, { supported: boolean; checkedAt: number }>();
 const HANDOFF_PROBE_CACHE_TTL_MS = 30_000;
 
@@ -497,6 +526,10 @@ const authHandoff = new DesktopAuthHandoffManager({
     pendingLoginReturnPath = undefined;
     focusOrRestoreMainWindow();
     if (mainWindow && !mainWindow.isDestroyed()) {
+      const currentUrl = mainWindow.webContents.getURL();
+      if (isOdShellPrototypeActive() && shouldRetainOdDocumentAfterLogin(currentUrl, resolveStudioOrigin(), returnPath)) {
+        return;
+      }
       void loadStudioIntoMainWindow(returnPath);
     }
   },
@@ -539,13 +572,23 @@ async function openInWindowLoginFlow(params?: {
   return { mode: 'in-window', state: 'in-window', url: loginUrl };
 }
 
-async function startDesktopSignIn(params?: {
+async function startDesktopSignInAttempt(params?: {
   returnPath?: string;
   switchAccount?: boolean;
-}): Promise<Record<string, unknown>> {
+}, isCurrent?: () => boolean): Promise<Record<string, unknown>> {
+  if (isCurrent && !isCurrent()) return { mode: 'browser-handoff', state: 'canceled' };
   const studioOrigin = resolveStudioOrigin();
+  const odWindow = isOdShellPrototypeActive() ? mainWindow : undefined;
   const returnPath = sanitizeAuthReturnPath(params?.returnPath);
   const supported = await isDesktopHandoffSupportedForOrigin(studioOrigin);
+  if (
+    (isCurrent && !isCurrent()) ||
+    (odWindow !== undefined && (
+      mainWindow !== odWindow || switchingMainWindow || shuttingDown || studioOrigin !== resolveStudioOrigin()
+    ))
+  ) {
+    return { mode: 'browser-handoff', state: 'canceled' };
+  }
   if (!supported) {
     logger.info('main', 'Desktop PKCE handoff route unavailable on Studio origin; using in-window sign-in', {
       studioOrigin,
@@ -557,6 +600,7 @@ async function startDesktopSignIn(params?: {
   }
 
   const startedAt = Date.now();
+  const attempt = ++pendingLoginAttempt;
   pendingLoginReturnPath = returnPath;
   desktopSentry.addBreadcrumb({
     category: 'auth',
@@ -569,7 +613,7 @@ async function startDesktopSignIn(params?: {
     });
     void result.completion
       .then(finalState => {
-        if (finalState.status !== 'authenticated') {
+        if (finalState.status !== 'authenticated' && attempt === pendingLoginAttempt) {
           pendingLoginReturnPath = undefined;
         }
         const endedAt = Date.now();
@@ -612,7 +656,7 @@ async function startDesktopSignIn(params?: {
       })
       .catch(() => {
         const endedAt = Date.now();
-        pendingLoginReturnPath = undefined;
+        if (attempt === pendingLoginAttempt) pendingLoginReturnPath = undefined;
         telemetry.record({
           category: 'auth.handoff',
           outcome: 'error',
@@ -637,7 +681,7 @@ async function startDesktopSignIn(params?: {
       codeChallenge: result.codeChallenge,
     };
   } catch (error) {
-    pendingLoginReturnPath = undefined;
+    if (attempt === pendingLoginAttempt) pendingLoginReturnPath = undefined;
     telemetry.record({
       category: 'auth.handoff',
       outcome: 'error',
@@ -645,6 +689,29 @@ async function startDesktopSignIn(params?: {
     });
     throw error;
   }
+}
+
+function startDesktopSignIn(params?: {
+  returnPath?: string;
+  switchAccount?: boolean;
+}, source: 'native' | 'navigation' = 'native'): Promise<Record<string, unknown>> {
+  if (!isOdShellPrototypeActive()) return startDesktopSignInAttempt(params);
+  return odLoginStart.start(mainWindow, async isCurrent => {
+    if (!isCurrent()) return { mode: 'browser-handoff', state: 'canceled' };
+    const status = authHandoff.getState().status;
+    if (status === 'exchanging' || (status === 'pending' && source === 'navigation')) {
+      return { mode: 'browser-handoff' };
+    }
+    if (inWindowAuthFallbackActive) {
+      return { mode: 'in-window', state: 'in-window' };
+    }
+    return startDesktopSignInAttempt(params, isCurrent);
+  });
+}
+
+function cancelDesktopSignIn(): Record<string, unknown> {
+  const canceledProbe = odLoginStart.cancel();
+  return authHandoff.cancelLogin(canceledProbe) as unknown as Record<string, unknown>;
 }
 
 function formatConfirmationDetail(request: HostConfirmationRequest): string {
@@ -829,6 +896,10 @@ function broadcastChromeState(): void {
 }
 
 function focusOrRestoreMainWindow(): void {
+  if (!mainWindow && isOdShellPrototypeActive() && !shuttingDown && !switchingMainWindow && app.isReady()) {
+    createMainWindow();
+    void loadStudioIntoMainWindow();
+  }
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
@@ -862,12 +933,11 @@ function buildRuntimeInfo(): HostRuntimeInfo {
 }
 
 function getPrivilegedGuardOptions(): PrivilegedIpcGuardOptions {
-  const active = signedConfig.getActiveConfig();
   return {
     mainWindow,
     channel: releaseChannel,
     studioUrl: resolveStudioUrl(),
-    allowedOrigins: active.allowedOrigins,
+    allowedOrigins: resolveAdditionalStudioOrigins(),
     allowLocalDevLoopback,
     explicitTestStudioOrigin: resolveExplicitTestStudioOrigin(),
     inWindowAuthFallbackActive,
@@ -881,11 +951,10 @@ function maybeReloadMainWindowForSignedConfigChange(): void {
   if (!currentUrl || currentUrl.startsWith('file://')) return;
   try {
     const currentOrigin = new URL(currentUrl).origin;
-    const active = signedConfig.getActiveConfig();
     const allowedOrigins = resolveAllowedStudioOrigins({
       channel: releaseChannel,
       studioUrl: resolveStudioUrl(),
-      allowedOrigins: active.allowedOrigins,
+      allowedOrigins: resolveAdditionalStudioOrigins(),
       allowLocalDevLoopback,
       explicitTestStudioOrigin: resolveExplicitTestStudioOrigin(),
     });
@@ -906,8 +975,10 @@ function getWindowPolicyConfig(): WindowPolicyConfig {
   return {
     studioOrigin: resolveStudioOrigin(),
     channel: releaseChannel,
-    allowedOrigins: active.allowedOrigins,
-    windowPolicy: active.windowPolicy,
+    allowedOrigins: resolveAdditionalStudioOrigins(),
+    windowPolicy: isOdShellPrototypeActive()
+      ? restrictOdShellWindowPolicy(active.windowPolicy)
+      : active.windowPolicy,
     explicitIdpAuthOrigins: resolveDefaultFallbackAuthOrigins(releaseChannel),
     inWindowAuthFallbackActive,
     allowLocalDevLoopback,
@@ -992,6 +1063,7 @@ function emitPreferencesChanged(): void {
 }
 
 function clearStartupLoadWatchdog(): void {
+  rearmStartupLoadWatchdog = null;
   if (startupLoadWatchdogTimer) {
     clearTimeout(startupLoadWatchdogTimer);
     startupLoadWatchdogTimer = null;
@@ -1081,7 +1153,50 @@ function showDesktopNotification(options: {
   }
 }
 
+/**
+ * OD can own pending saves in its mounted product. For destructive transitions
+ * close the actual document before changing partitions, storage, or scheduling
+ * a restart. Cancellation leaves every piece of shell state where it was.
+ */
+async function runAfterOdWindowClose<T>(
+  action: (windowReplaced: () => void) => Promise<T>,
+  canceled: T,
+): Promise<T> {
+  if (switchingMainWindow || shuttingDown || quitPromptOpen) return canceled;
+  if (!isOdShellPrototypeActive()) return action(() => {});
+  switchingMainWindow = true;
+  return runGuardedWindowTransition(
+    mainWindow,
+    () => { switchingMainWindow = false; },
+    () => {
+      if (!mainWindow && !shuttingDown) {
+        createMainWindow();
+        void loadStudioIntoMainWindow();
+      }
+    },
+    action,
+    canceled,
+  );
+}
+
+async function relaunchDesktop(): Promise<HostInvokeResult<{ relaunching: boolean }>> {
+  return runAfterOdWindowClose<HostInvokeResult<{ relaunching: boolean }>>(async () => {
+    quitConfirmed = true;
+    shuttingDown = true;
+    app.relaunch();
+    setImmediate(() => app.quit());
+    return hostOk({ relaunching: true });
+  }, hostErr('USER_DENIED', 'Relaunch canceled.'));
+}
+
 async function installDownloadedUpdate(): Promise<{ ok: boolean; error?: string }> {
+  if (isOdShellPrototypeActive() && app.isPackaged) {
+    return runAfterOdWindowClose(performUpdateInstall, { ok: false, error: 'Update restart canceled.' });
+  }
+  return performUpdateInstall();
+}
+
+async function performUpdateInstall(): Promise<{ ok: boolean; error?: string }> {
   const startedAt = Date.now();
   const result = await updater.installUpdateNow(async () => {
     quitConfirmed = true;
@@ -1115,12 +1230,12 @@ async function installDownloadedUpdate(): Promise<{ ok: boolean; error?: string 
 }
 
 function getAllowedHistoryOrigins(): Set<string> {
-  const active = signedConfig.getActiveConfig();
   return resolveAllowedStudioOrigins({
     channel: releaseChannel,
     studioUrl: resolveStudioUrl(),
-    allowedOrigins: active.allowedOrigins,
+    allowedOrigins: resolveAdditionalStudioOrigins(),
     allowLocalDevLoopback,
+    ...(isOdShellPrototypeActive() ? { explicitTestStudioOrigin: odShellPrototypeUrl } : {}),
   });
 }
 
@@ -1163,12 +1278,14 @@ function navigateMainWindowHistory(direction: 'back' | 'forward'): boolean {
 }
 
 function dispatchMenuAction(action: DesktopMenuAction): void {
+  if (switchingMainWindow && isOdShellPrototypeActive()) return;
   if (action === 'export-logs') {
     void exportLogsWithDialog();
     return;
   }
-  if (action === 'reload-app' && mainWindow && !mainWindow.isDestroyed()) {
-    void loadStudioIntoMainWindow();
+  if (action === 'reload-app') {
+    if (mainWindow && !mainWindow.isDestroyed()) void loadStudioIntoMainWindow();
+    else if (isOdShellPrototypeActive()) focusOrRestoreMainWindow();
     return;
   }
   if (action === 'check-updates') {
@@ -1477,6 +1594,11 @@ async function showRetryPage(info: {
 async function loadStudioIntoMainWindow(targetPath?: string): Promise<void> {
   const win = mainWindow;
   if (!win || win.isDestroyed()) return;
+  const isCurrentGeneration = studioLoadGeneration.begin();
+  const isCurrentLoad = () => mainWindow === win && isCurrentGeneration();
+  const previousUrl = win.webContents.getURL();
+  const previousRendererReady = rendererReady;
+  const previousAuthFallback = inWindowAuthFallbackActive;
   clearStartupLoadWatchdog();
   clearUnresponsiveTimer();
   showingRetryPage = false;
@@ -1505,37 +1627,62 @@ async function loadStudioIntoMainWindow(targetPath?: string): Promise<void> {
     data: { url: sanitizeUrlForBreadcrumb(targetUrl) },
   });
 
-  startupLoadWatchdogTimer = setTimeout(() => {
-    startupLoadWatchdogTimer = null;
-    if (shuttingDown || !mainWindow || mainWindow.isDestroyed() || showingRetryPage || rendererReady) {
-      return;
-    }
-    const loadedUrl = mainWindow.webContents.getURL();
-    if (loadedUrl && !loadedUrl.startsWith('file://') && !mainWindow.webContents.isLoadingMainFrame()) {
-      return;
-    }
-    logger.warn('main', 'Cloud Studio load timed out', { url: targetUrl, timeoutMs: STARTUP_LOAD_TIMEOUT_MS });
-    const zh = isZhAppLocale();
-    void showRetryPage({
-      badge: zh ? '连接超时' : 'Connection timed out',
-      title: zh ? '连接 OpenDesign 超时' : 'Taking longer than usual to connect',
-      code: 'NET_TIMEOUT',
-      message: zh
-        ? '暂时未能连上 OpenDesign Cloud，请检查网络或代理设置后重试。'
-        : 'OpenDesign Cloud did not respond in time. Check your network or proxy settings and retry.',
-      detail: `${targetUrl} (${Math.round(STARTUP_LOAD_TIMEOUT_MS / 1000)}s)`,
-      force: true,
-    });
-  }, STARTUP_LOAD_TIMEOUT_MS);
+  const armWatchdog = () => {
+    if (!isCurrentLoad()) return;
+    clearStartupLoadWatchdog();
+    rearmStartupLoadWatchdog = armWatchdog;
+    startupLoadWatchdogTimer = setTimeout(() => {
+      if (!isCurrentLoad()) return;
+      startupLoadWatchdogTimer = null;
+      rearmStartupLoadWatchdog = null;
+      if (shuttingDown || !mainWindow || mainWindow.isDestroyed() || showingRetryPage || rendererReady) {
+        return;
+      }
+      const loadedUrl = mainWindow.webContents.getURL();
+      if (loadedUrl && !loadedUrl.startsWith('file://') && !mainWindow.webContents.isLoadingMainFrame()) {
+        return;
+      }
+      logger.warn('main', 'Cloud Studio load timed out', { url: targetUrl, timeoutMs: STARTUP_LOAD_TIMEOUT_MS });
+      const zh = isZhAppLocale();
+      void showRetryPage({
+        badge: zh ? '连接超时' : 'Connection timed out',
+        title: zh ? '连接 OpenDesign 超时' : 'Taking longer than usual to connect',
+        code: 'NET_TIMEOUT',
+        message: zh
+          ? '暂时未能连上 OpenDesign Cloud，请检查网络或代理设置后重试。'
+          : 'OpenDesign Cloud did not respond in time. Check your network or proxy settings and retry.',
+        detail: `${targetUrl} (${Math.round(STARTUP_LOAD_TIMEOUT_MS / 1000)}s)`,
+        force: true,
+      });
+    }, STARTUP_LOAD_TIMEOUT_MS);
+  };
+  armWatchdog();
 
   try {
     await win.loadURL(targetUrl);
   } catch (error) {
+    // A superseded load may reject while the replacement still displays the
+    // old document. It must not stop the new watchdog or restore old state.
+    if (!isCurrentLoad()) return;
     clearStartupLoadWatchdog();
     // If shutting down, window was destroyed, or `did-fail-load` already transitioned to retry.html
     // (which aborts the superseded `loadURL` promise with ERR_ABORTED -3), exit cleanly.
     if (shuttingDown || win.isDestroyed() || showingRetryPage) return;
     const message = error instanceof Error ? error.message : String(error);
+    if (
+      isOdShellPrototypeActive() &&
+      isRetainedDocumentLoadAbort({
+        message,
+        previousUrl,
+        currentUrl: win.webContents.getURL(),
+        studioOrigin: resolveStudioOrigin(),
+      })
+    ) {
+      rendererReady = previousRendererReady;
+      inWindowAuthFallbackActive = inWindowAuthFallbackActive || previousAuthFallback;
+      logger.info('main', 'Studio navigation canceled; retaining the current document');
+      return;
+    }
     logger.error('main', 'Failed to load cloud Studio URL', { error: message });
     await showRetryPage({
       code: 'LOAD_FAILED',
@@ -1581,6 +1728,7 @@ const envController = createDesktopEnvironmentController({
   progressCoordinator,
   getMainWindow: () => mainWindow,
   createMainWindow,
+  runAfterOdWindowClose,
   getCurrentTheme: () => currentTheme,
   getEffectiveAppLocale,
   isZhAppLocale,
@@ -1652,6 +1800,7 @@ function registerCapabilities(): void {
       inWindowAuthFallbackActive = active;
     },
     startDesktopSignIn,
+    cancelDesktopSignIn,
     openInWindowLoginFlow,
     maybeReloadMainWindowForSignedConfigChange,
     onSignedConfigApplied: () => {
@@ -1668,9 +1817,7 @@ function registerCapabilities(): void {
     },
     getOpenAtLoginSupport,
     isZhAppLocale,
-    markQuitConfirmed: () => {
-      quitConfirmed = true;
-    },
+    relaunchDesktop,
   });
 }
 
@@ -1793,6 +1940,12 @@ function copyEnvironmentDiagnostics(): void {
 }
 
 async function handleDeepLinkOpen(params: Readonly<Record<string, string>>): Promise<void> {
+  if (switchingMainWindow || shuttingDown) return;
+  if (!mainWindow && isOdShellPrototypeActive() && app.isReady() && params.path && !params.env) {
+    createMainWindow();
+    await loadStudioIntoMainWindow(params.path);
+    return;
+  }
   await envController.handleDeepLinkOpen(params);
 }
 
@@ -1869,7 +2022,7 @@ function createMainWindow(): BrowserWindow {
       const authNav = parseStudioAuthNavigationUrl(url, resolveStudioOrigin());
       if (authNav) {
         event.preventDefault();
-        void startDesktopSignIn(authNav).catch(error => {
+        void startDesktopSignIn(authNav, 'navigation').catch(error => {
           logger.error('main', 'Desktop sign-in navigation intercept failed', {
             url,
             error: error instanceof Error ? error.message : String(error),
@@ -1979,9 +2132,35 @@ function createMainWindow(): BrowserWindow {
     revealOnceReady();
   });
 
+  win.webContents.on('will-prevent-unload', event => {
+    if (!isOdShellPrototypeActive()) return;
+    // User decision time is not a network load timeout. Resume with a full
+    // timeout after either response; a canceled load's catch disarms it.
+    const resumeWatchdog = rearmStartupLoadWatchdog;
+    if (resumeWatchdog) clearStartupLoadWatchdog();
+    const zh = isZhAppLocale();
+    const response = dialog.showMessageBoxSync({
+      type: 'warning',
+      title: zh ? '尚未保存的更改' : 'Unsaved Changes',
+      message: zh ? '有更改尚未保存，确定离开吗？' : 'Some changes may not be saved. Leave anyway?',
+      buttons: zh ? ['取消', '离开'] : ['Cancel', 'Leave'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (response === 1) {
+      // Electron's event is inverted: preventDefault overrides the page veto.
+      event.preventDefault();
+    } else {
+      quitConfirmed = false;
+      shuttingDown = false;
+    }
+    resumeWatchdog?.();
+  });
+
   win.on('close', event => {
     flushMainWindowState();
-    if (platform === 'darwin' && !shuttingDown) {
+    if (platform === 'darwin' && !shuttingDown && !isOdShellPrototypeActive()) {
       event.preventDefault();
       if (win.isFullScreen()) {
         win.once('leave-full-screen', () => {
@@ -2008,6 +2187,8 @@ function createMainWindow(): BrowserWindow {
     }
     if (mainWindow === win) {
       mainWindow = null;
+      odLoginStart.cancel();
+      rendererReady = false;
       injectedChromeCssKey = null;
       if (!switchingMainWindow) {
         authHandoff.cancelLogin();
@@ -2406,6 +2587,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
+  if (switchingMainWindow || shuttingDown) return;
   if (!mainWindow && app.isReady()) {
     void bootDesktop();
   } else {
@@ -2447,6 +2629,10 @@ async function promptQuitWithConfirmation(): Promise<void> {
 }
 
 app.on('before-quit', event => {
+  if (switchingMainWindow && !shuttingDown) {
+    event.preventDefault();
+    return;
+  }
   if (
     !quitConfirmed &&
     !shuttingDown &&
@@ -2460,6 +2646,14 @@ app.on('before-quit', event => {
     return;
   }
   shuttingDown = true;
+  if (!isOdShellPrototypeActive()) finishQuitCleanup();
+});
+
+app.on('will-quit', () => {
+  if (isOdShellPrototypeActive()) finishQuitCleanup();
+});
+
+function finishQuitCleanup(): void {
   closeEnvironmentSwitcherWindow();
   dismissBootOverlay({ immediate: true });
   clearStartupLoadWatchdog();
@@ -2481,7 +2675,7 @@ app.on('before-quit', event => {
   dailyUpdateCheckTimer = null;
   logger.markSessionEnded('quit');
   sessionTracker.end();
-});
+}
 
 nativeTheme.on('updated', () => {
   if (themePreference !== 'system') return;

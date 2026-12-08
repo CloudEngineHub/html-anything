@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   classifyLoadFailure,
   createIncidentId,
+  isRetainedDocumentLoadAbort,
   probeConnectivity,
 } from '../src/startup-health.ts';
 
@@ -74,4 +75,50 @@ test('the retry page shows the reference that the shell reported the failure und
   // Every caller goes through here, so a failure cannot reach the user unreported or unnumbered.
   assert.match(showRetryPage, /reportLoadFailure\(\{ code: info\.code, detail: info\.detail, incidentId \}\)/);
   assert.match(showRetryPage, /query\.incident = incidentId/);
+});
+
+test('canceled platform navigation retains a trusted document without entering retry', () => {
+  const studioOrigin = 'https://shell.example.test';
+  const previousUrl = studioOrigin + '/motion/editor/project';
+  const options = {
+    message: "ERR_ABORTED (-3) loading 'https://shell.example.test/motion/explore'",
+    previousUrl,
+    currentUrl: previousUrl,
+    studioOrigin,
+  };
+  assert.equal(isRetainedDocumentLoadAbort(options), true);
+  assert.equal(isRetainedDocumentLoadAbort({ ...options, message: 'ERR_CONNECTION_RESET (-101)' }), false);
+  assert.equal(isRetainedDocumentLoadAbort({ ...options, currentUrl: studioOrigin + '/motion/explore' }), false);
+  assert.equal(isRetainedDocumentLoadAbort({ ...options, previousUrl: '', currentUrl: '' }), false);
+  assert.equal(isRetainedDocumentLoadAbort({ ...options, studioOrigin: 'https://other.example.test' }), false);
+  for (const url of ['file:///retry.html', 'about:blank', 'https://user@shell.example.test/motion']) {
+    assert.equal(isRetainedDocumentLoadAbort({ ...options, previousUrl: url, currentUrl: url }), false);
+  }
+});
+
+test('a superseded load cannot clear the active watchdog or restore the old readiness state', async () => {
+  const { createStudioLoadGeneration } = await import('../src/startup-health.ts');
+  const loads = createStudioLoadGeneration();
+  let rendererReady = true;
+  let authFallback = true;
+  let watchdog = 'old';
+  const previousReady = rendererReady;
+  const previousAuthFallback = authFallback;
+  const oldIsCurrent = loads.begin();
+  rendererReady = false;
+  authFallback = false;
+  watchdog = 'new';
+  const newIsCurrent = loads.begin();
+
+  // Both loading attempts can still report the same previous URL, but only
+  // the latest generation owns the shared readiness and watchdog state.
+  if (oldIsCurrent()) {
+    watchdog = null;
+    rendererReady = previousReady;
+    authFallback = previousAuthFallback;
+  }
+  assert.equal(watchdog, 'new');
+  assert.equal(rendererReady, false);
+  assert.equal(authFallback, false);
+  assert.equal(newIsCurrent(), true);
 });
