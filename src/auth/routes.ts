@@ -20,7 +20,7 @@ import {
   mountDesktopHandoffRoutes,
   parseDesktopStartReturnTo,
 } from './desktop-handoff.ts';
-import { createAuthMiddleware, getAuthContext, type AuthEnv, type AuthMiddlewareDeps } from './middleware.ts';
+import { authNoStore, createAuthMiddleware, getAuthContext, type AuthEnv, type AuthMiddlewareDeps } from './middleware.ts';
 import {
   buildAuthorizationServerMetadata,
   buildOAuth21Config,
@@ -533,6 +533,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
       host.origin, new OidcService(oidcConfigFromAppConfig(deps.config, host), oidcCache),
     ]),
   );
+  app.use('/auth/*', authNoStore);
   app.use('/auth/*', async (c, next) => {
     const host = resolveBrowserAuthHost(deps.config, c.req.raw);
     if (!host) return c.json({ code: 'FORBIDDEN', error: 'Untrusted browser host' }, 403);
