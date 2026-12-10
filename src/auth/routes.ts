@@ -461,14 +461,14 @@ interface SilentSignInAttempt {
 
 function readSilentSignInAttempt(cookies: Record<string, string>, state: string): SilentSignInAttempt {
   const raw = cookies[silentSignInCookieName(state)];
-  const fallback: SilentSignInAttempt = { txCookieValue: null, returnTo: OD_SILENT_SIGNIN_COMPLETE_PATH, attribution: {} };
+  const fallback: SilentSignInAttempt = { txCookieValue: null, returnTo: OD_SILENT_SIGNIN_COMPLETE_PATH, attribution: { hookId: 'silent_sync' } };
   if (!raw) return fallback;
   try {
     const parsed = JSON.parse(decodeURIComponent(raw)) as { tx?: unknown; returnTo?: unknown };
     return {
       txCookieValue: typeof parsed.tx === 'string' && parsed.tx ? parsed.tx : null,
       returnTo: assertSafeReturnTo(typeof parsed.returnTo === 'string' ? parsed.returnTo : null),
-      attribution: parseAuthAttributionCookie(raw),
+      attribution: { ...parseAuthAttributionCookie(raw), hookId: 'silent_sync' },
     };
   } catch {
     return fallback;
@@ -694,12 +694,13 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
     const secureCookie = isHttpsOrigin(host.origin);
     const oidc = host.additional ? additionalOidc.get(host.origin) : deps.oidc;
     const returnTo = assertSafeReturnTo(c.req.query('returnTo'));
-    const hookId = sanitizeHookId(c.req.query('hook_id'));
     const entryId = sanitizeEntryId(c.req.query('entry_id'));
     const deviceId = sanitizeBrowserDeviceId(c.req.query('device_id'));
     const switchAccount = c.req.query('switch') === '1';
     const prompt = c.req.query('prompt') ?? (switchAccount ? 'login' : null);
     const silent = prompt === 'none' && !switchAccount;
+    const requestedHookId = sanitizeHookId(c.req.query('hook_id'));
+    const hookId = silent ? 'silent_sync' : requestedHookId === 'silent_sync' ? undefined : requestedHookId;
 
     if (switchAccount) {
       const cookies = parseCookies(c.req.header('cookie'));
@@ -842,6 +843,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
           if (verified) {
             deps.cloudTracking?.trackWebSignInResult({
               outcome: 'cancelled',
+              cancelSource: 'silent_sync',
               hookId: authAttribution.hookId,
               entryId: authAttribution.entryId,
               deviceId: authAttribution.deviceId,
@@ -857,6 +859,7 @@ export function createAuthRoutes(deps: AuthRoutesDeps): Hono<AuthEnv> {
         if (verified) {
           deps.cloudTracking?.trackWebSignInResult({
             outcome: 'cancelled',
+            cancelSource: 'browser',
             hookId: authAttribution.hookId,
             entryId: authAttribution.entryId,
             deviceId: authAttribution.deviceId,
